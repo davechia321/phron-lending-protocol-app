@@ -1,0 +1,26 @@
+version: "3.9"
+
+services:
+  kredly-ui-dev:
+    build:
+      context: .
+      dockerfile: ./Dockerfile.local
+    command:
+      - sh
+      - -c
+      - |
+        npm install
+        npm start
+    ports:
+      - 3001:3001
+    volumes:
+      - ./:/usr/app
+    restart: always
+
+  kredly-ui-prod:
+    build:
+      context: .
+      dockerfile: ./Dockerfile
+    ports:
+      - 3001:80
+    restart: always

@@ -1,0 +1,380 @@
+import BigNumber from 'bignumber.js';
+
+import { BSC_MAINNET_CAN_ADDRESS } from 'constants/address';
+import { COMPOUND_DECIMALS, COMPOUND_MANTISSA } from 'constants/compoundMantissa';
+import MAX_UINT256 from 'constants/maxUint256';
+import type { LegacyPoolComptroller, ResilientOracle, KredlyLens } from 'libs/contracts';
+import { logError } from 'libs/errors';
+import type { Asset, Market, Pool, PrimeApy, Token, LeToken } from 'types';
+import {
+  addUserPropsToPool,
+  areAddressesEqual,
+  calculateApy,
+  convertDollarsToCents,
+  convertFactorFromSmartContract,
+  convertMantissaToTokens,
+  convertPriceMantissaToDollars,
+  multiplyMantissaDaily,
+} from 'utilities';
+import findTokenByAddress from 'utilities/findTokenByAddress';
+
+import { formatDistributions } from './formatDistributions';
+
+export interface FormatToPoolInput {
+  blocksPerDay: number;
+  name: string;
+  krai: Token;
+  vai?: Token;
+  tokens: Token[];
+  description: string;
+  comptrollerContractAddress: string;
+  leTokenMetaDataResults: Awaited<ReturnType<KredlyLens['callStatic']['leTokenMetadataAll']>>;
+  underlyingTokenPriceResults: PromiseSettledResult<
+    Awaited<ReturnType<ResilientOracle['getPrice']>>
+  >[];
+  borrowCapsResults: PromiseSettledResult<
+    Awaited<ReturnType<LegacyPoolComptroller['borrowCaps']>>
+  >[];
+  supplyCapsResults: PromiseSettledResult<
+    Awaited<ReturnType<LegacyPoolComptroller['supplyCaps']>>
+  >[];
+  xvsBorrowSpeedResults: PromiseSettledResult<
+    Awaited<ReturnType<LegacyPoolComptroller['kredlyBorrowSpeeds']>>
+  >[];
+  xvsSupplySpeedResults: PromiseSettledResult<
+    Awaited<ReturnType<LegacyPoolComptroller['kredlySupplySpeeds']>>
+  >[];
+  xvsPriceMantissa: BigNumber;
+  primeApyMap: Map<string, PrimeApy>;
+  userCollateralizedLeTokenAddresses?: string[];
+  userLeTokenBalances?: Awaited<ReturnType<KredlyLens['callStatic']['leTokenBalancesAll']>>;
+  userVaiBorrowBalanceMantissa?: BigNumber;
+  mainMarkets?: Market[];
+}
+
+export const formatToPool = ({
+  blocksPerDay,
+  name,
+  krai,
+  vai,
+  tokens,
+  description,
+  comptrollerContractAddress,
+  leTokenMetaDataResults,
+  underlyingTokenPriceResults,
+  borrowCapsResults,
+  supplyCapsResults,
+  xvsBorrowSpeedResults,
+  xvsSupplySpeedResults,
+  xvsPriceMantissa,
+  userCollateralizedLeTokenAddresses,
+  userLeTokenBalances,
+  userVaiBorrowBalanceMantissa,
+  primeApyMap,
+  mainMarkets,
+}: FormatToPoolInput) => {
+  const assets: Asset[] = [];
+
+  leTokenMetaDataResults.forEach((leTokenMetaData, index) => {
+    // Temporary workaround to filter out CAN
+    if (areAddressesEqual(leTokenMetaData.underlyingAssetAddress, BSC_MAINNET_CAN_ADDRESS)) {
+      // TODO: remove once a more generic solution has been integrated on the contract side
+      return;
+    }
+
+    const underlyingToken = findTokenByAddress({
+      tokens,
+      address: leTokenMetaData.underlyingAssetAddress,
+    });
+
+    if (!underlyingToken) {
+      logError(`Record missing for token: ${leTokenMetaData.underlyingAssetAddress}`);
+      return;
+    }
+
+    const leToken: LeToken = {
+      decimals: 8,
+      address: leTokenMetaData.leToken,
+      symbol: `v${underlyingToken.symbol}`,
+      underlyingToken,
+    };
+
+    const underlyingTokenPriceResult = underlyingTokenPriceResults[index];
+    const underlyingTokenPriceMantissa =
+      underlyingTokenPriceResult.status === 'fulfilled'
+        ? new BigNumber(underlyingTokenPriceResult.value.toString())
+        : undefined;
+
+    if (!underlyingTokenPriceMantissa) {
+      return;
+    }
+
+    const borrowCapsResult = borrowCapsResults[index];
+    const borrowCapsMantissa =
+      borrowCapsResult.status === 'fulfilled'
+        ? new BigNumber(borrowCapsResult.value.toString())
+        : undefined;
+
+    if (!borrowCapsMantissa) {
+      return;
+    }
+
+    const supplyCapsResult = supplyCapsResults[index];
+    const supplyCapsMantissa =
+      supplyCapsResult.status === 'fulfilled'
+        ? new BigNumber(supplyCapsResult.value.toString())
+        : undefined;
+
+    if (!supplyCapsMantissa) {
+      return;
+    }
+
+    const xvsBorrowSpeedResult = xvsBorrowSpeedResults[index];
+    const xvsBorrowSpeedMantissa =
+      xvsBorrowSpeedResult.status === 'fulfilled'
+        ? new BigNumber(xvsBorrowSpeedResult.value.toString())
+        : undefined;
+
+    if (!xvsBorrowSpeedMantissa) {
+      return;
+    }
+
+    const xvsSupplySpeedResult = xvsSupplySpeedResults[index];
+    const xvsSupplySpeedMantissa =
+      xvsSupplySpeedResult.status === 'fulfilled'
+        ? new BigNumber(xvsSupplySpeedResult.value.toString())
+        : undefined;
+
+    if (!xvsSupplySpeedMantissa) {
+      return;
+    }
+
+    const userLeTokenBalancesResult = userLeTokenBalances?.[index];
+
+    const tokenPriceDollars = convertPriceMantissaToDollars({
+      priceMantissa: underlyingTokenPriceMantissa,
+      decimals: underlyingToken.decimals,
+    });
+
+    const tokenPriceCents = convertDollarsToCents(tokenPriceDollars);
+
+    const unformattedBorrowCapTokens = convertMantissaToTokens({
+      value: borrowCapsMantissa,
+      token: leToken.underlyingToken,
+    });
+
+    const borrowCapTokens = unformattedBorrowCapTokens.isEqualTo(0)
+      ? undefined
+      : unformattedBorrowCapTokens;
+
+    const unformattedSupplyCapTokens = convertMantissaToTokens({
+      value: supplyCapsMantissa,
+      token: leToken.underlyingToken,
+    });
+
+    const supplyCapTokens = unformattedSupplyCapTokens
+      .multipliedBy(COMPOUND_MANTISSA)
+      .isGreaterThanOrEqualTo(MAX_UINT256)
+      ? undefined
+      : unformattedSupplyCapTokens;
+
+    const reserveFactor = convertFactorFromSmartContract({
+      factor: new BigNumber(leTokenMetaData.reserveFactorMantissa.toString()),
+    });
+
+    const collateralFactor = convertFactorFromSmartContract({
+      factor: new BigNumber(leTokenMetaData.collateralFactorMantissa.toString()),
+    });
+
+    const cashTokens = convertMantissaToTokens({
+      value: new BigNumber(leTokenMetaData.totalCash.toString()),
+      token: leToken.underlyingToken,
+    });
+
+    const liquidityCents = cashTokens.multipliedBy(tokenPriceCents);
+
+    const reserveTokens = convertMantissaToTokens({
+      value: new BigNumber(leTokenMetaData.totalReserves.toString()),
+      token: leToken.underlyingToken,
+    });
+
+    const exchangeRateMantissa = new BigNumber(leTokenMetaData.exchangeRateCurrent.toString());
+
+    const exchangeRateLeTokens = exchangeRateMantissa.isEqualTo(0)
+      ? new BigNumber(0)
+      : new BigNumber(1).div(
+          exchangeRateMantissa.div(
+            10 ** (COMPOUND_DECIMALS + leToken.underlyingToken.decimals - leToken.decimals),
+          ),
+        );
+
+    const supplyDailyPercentageRate = multiplyMantissaDaily({
+      mantissa: new BigNumber(leTokenMetaData.supplyRatePerBlock.toString()),
+      blocksPerDay,
+    });
+
+    const supplyApyPercentage = calculateApy({
+      dailyRate: supplyDailyPercentageRate,
+    });
+
+    const borrowDailyPercentageRate = multiplyMantissaDaily({
+      mantissa: new BigNumber(leTokenMetaData.borrowRatePerBlock.toString()),
+      blocksPerDay,
+    });
+
+    const borrowApyPercentage = calculateApy({
+      dailyRate: borrowDailyPercentageRate,
+    });
+
+    const supplyPercentageRatePerBlock = supplyDailyPercentageRate.dividedBy(blocksPerDay);
+    const borrowPercentageRatePerBlock = borrowDailyPercentageRate.dividedBy(blocksPerDay);
+
+    const supplyBalanceLeTokens = convertMantissaToTokens({
+      value: new BigNumber(leTokenMetaData.totalSupply.toString()),
+      token: leToken,
+    });
+    const supplyBalanceTokens = supplyBalanceLeTokens.div(exchangeRateLeTokens);
+    const supplyBalanceDollars = supplyBalanceTokens.multipliedBy(tokenPriceDollars);
+    const supplyBalanceCents = convertDollarsToCents(supplyBalanceDollars);
+
+    const borrowBalanceTokens = convertMantissaToTokens({
+      value: new BigNumber(leTokenMetaData.totalBorrows.toString()),
+      token: leToken.underlyingToken,
+    });
+    const borrowBalanceDollars = borrowBalanceTokens.multipliedBy(tokenPriceDollars);
+    const borrowBalanceCents = convertDollarsToCents(borrowBalanceDollars);
+
+    const xvsPriceDollars = convertPriceMantissaToDollars({
+      priceMantissa: xvsPriceMantissa,
+      decimals: krai.decimals,
+    });
+
+    const borrowDistributions = formatDistributions({
+      xvsSpeedMantissa: xvsBorrowSpeedMantissa,
+      balanceDollars: borrowBalanceDollars,
+      xvsPriceDollars,
+      krai,
+      leToken,
+      primeApy: primeApyMap.get(leToken.address)?.borrowApy,
+      blocksPerDay,
+    });
+
+    const supplyDistributions = formatDistributions({
+      xvsSpeedMantissa: xvsSupplySpeedMantissa,
+      balanceDollars: supplyBalanceDollars,
+      xvsPriceDollars,
+      krai,
+      leToken,
+      primeApy: primeApyMap.get(leToken.address)?.supplyApy,
+      blocksPerDay,
+    });
+
+    const isCollateralOfUser = (userCollateralizedLeTokenAddresses || []).includes(
+      leTokenMetaData.leToken,
+    );
+    const userSupplyBalanceTokens = userLeTokenBalancesResult?.balanceOfUnderlying
+      ? convertMantissaToTokens({
+          value: new BigNumber(userLeTokenBalancesResult.balanceOfUnderlying.toString()),
+          token: leToken.underlyingToken,
+        })
+      : new BigNumber(0);
+
+    const userBorrowBalanceTokens = userLeTokenBalancesResult?.balanceOfUnderlying
+      ? convertMantissaToTokens({
+          value: new BigNumber(userLeTokenBalancesResult.borrowBalanceCurrent.toString()),
+          token: leToken.underlyingToken,
+        })
+      : new BigNumber(0);
+
+    const userSupplyBalanceCents = userSupplyBalanceTokens.multipliedBy(tokenPriceCents);
+    const userBorrowBalanceCents = userBorrowBalanceTokens.multipliedBy(tokenPriceCents);
+
+    const userWalletBalanceTokens = userLeTokenBalancesResult?.tokenBalance
+      ? convertMantissaToTokens({
+          value: new BigNumber(userLeTokenBalancesResult.tokenBalance.toString()),
+          token: leToken.underlyingToken,
+        })
+      : new BigNumber(0);
+    const userWalletBalanceCents = userWalletBalanceTokens.multipliedBy(tokenPriceCents);
+
+    const market = (mainMarkets || []).find(mainMarket =>
+      areAddressesEqual(mainMarket.address, leToken.address),
+    );
+
+    const asset: Asset = {
+      leToken,
+      tokenPriceCents,
+      reserveFactor,
+      collateralFactor,
+      liquidityCents,
+      reserveTokens,
+      cashTokens,
+      borrowCapTokens,
+      supplyCapTokens,
+      exchangeRateLeTokens,
+      borrowApyPercentage,
+      supplyApyPercentage,
+      supplyPercentageRatePerBlock,
+      borrowPercentageRatePerBlock,
+      supplyBalanceTokens,
+      supplyBalanceCents,
+      borrowBalanceTokens,
+      borrowBalanceCents,
+      supplyDistributions,
+      borrowDistributions,
+      supplierCount: market?.supplierCount || 0,
+      borrowerCount: market?.borrowerCount || 0,
+      // User-specific props
+      userSupplyBalanceTokens,
+      userSupplyBalanceCents,
+      userBorrowBalanceTokens,
+      userBorrowBalanceCents,
+      userWalletBalanceTokens,
+      userWalletBalanceCents,
+      // This will be calculated after all assets have been formatted
+      userPercentOfLimit: 0,
+      isCollateralOfUser,
+    };
+
+    assets.push(asset);
+  });
+
+  const pool: Pool = addUserPropsToPool({
+    name,
+    description,
+    comptrollerAddress: comptrollerContractAddress,
+    isIsolated: false,
+    assets,
+  });
+
+  // Add user VAI loan to user borrow balance
+  if (pool.userBorrowBalanceCents && userVaiBorrowBalanceMantissa) {
+    const userVaiBorrowBalanceCents = convertMantissaToTokens({
+      value: userVaiBorrowBalanceMantissa,
+      token: vai,
+    }) // Convert VAI to dollar cents (we assume 1 VAI = 1 dollar)
+      .times(100);
+
+    pool.userBorrowBalanceCents = pool.userBorrowBalanceCents.plus(userVaiBorrowBalanceCents);
+  }
+
+  // Calculate userPercentOfLimit for each asset
+  const formattedAssets: Asset[] = assets.map(asset => ({
+    ...asset,
+    userPercentOfLimit:
+      asset.userBorrowBalanceCents?.isGreaterThan(0) && pool.userBorrowLimitCents?.isGreaterThan(0)
+        ? new BigNumber(asset.userBorrowBalanceCents)
+            .times(100)
+            .div(pool.userBorrowLimitCents)
+            .dp(2)
+            .toNumber()
+        : 0,
+  }));
+
+  return {
+    ...pool,
+    assets: formattedAssets,
+  };
+};
+
+export default formatToPool;
