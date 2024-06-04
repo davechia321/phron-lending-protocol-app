@@ -23,25 +23,25 @@ const phrToken: Token = {
 export const tokens: Token[] = [
   phrToken,
   {
-    address: '0x7831486E707737A69e9fb3597abF3f710893F764',
+    address: '0x42FC710ff3135BE9594357Fdd5a6a9F9a8Bc3189',
     decimals: 18,
     symbol: 'KRAI',
     asset: kreiLogo,
   },
   {
-    address: '0xcC42cbD04c91714a9E2bA488fe220AB3e2BeC644',
+    address: '0xeC89670b3D41b07F14A882b4af032E0442db6334',
     decimals: 18,
-    symbol: 'MNT',
-    asset: MNTLogo,
+    symbol: 'WPHR',
+    asset: PHRLogo,
   },
   {
-    address: '0x77b12a8c4cCfa7Df4fdBC0f05FcEf0fb38C04fe7',
+    address: '0xa896eB4C16E12312c5aDf45FcdE547eE2e8cB542',
     decimals: 18,
     symbol: 'WETH',
     asset: wethLogo,
   },
   {
-    address: '0x6370e48B5768334C590FaAe589CeCe875DB9a3C8',
+    address: '0x77Bb04Fc2e34116A0cf75667BfbF32Aaa6b858fD',
     decimals: 6,
     symbol: 'USDC',
     asset: usdcLogo,
